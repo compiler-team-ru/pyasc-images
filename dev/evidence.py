@@ -1,6 +1,7 @@
 """Pytest evidence plugin: preserve every collected node and all phase results."""
 import json
 import os
+import shutil
 from pathlib import Path
 
 inventory = []
@@ -42,3 +43,16 @@ def pytest_runtest_logreport(report):
 
 def pytest_sessionfinish(session, exitstatus):
     checkpoint(int(exitstatus))
+
+def pytest_runtest_logfinish(nodeid, location):
+    # These are disposable diagnostics. Keep live JIT caches and pytest evidence.
+    if os.environ.get('DEV_SHARD_SCRATCH') == '1':
+        root = Path(os.environ['DEV_EVIDENCE']).parent
+        for name in ('camodel', 'dumps'):
+            folder = root / name
+            if folder.is_dir() and not folder.is_symlink():
+                for path in folder.iterdir():
+                    if path.is_symlink() or not path.is_dir():
+                        path.unlink()
+                    else:
+                        shutil.rmtree(path)

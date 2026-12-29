@@ -256,6 +256,20 @@ runner loss can still leave the last unobserved phase unknown.
 The Python controller enforces deadlines and records `timed_out` explicitly;
 budget expiry is retryable and is never inferred from a SIGKILL exit code.
 
+During full qualification the runner samples free space every ten seconds and
+logs usage by shard directory every five minutes. Below 2 GiB free, the disk
+guard stops the shard and records an incomplete result with category `disk`.
+The job fails after saving the checkpoint. Inspect the disk samples and the
+active node before retrying. Temporary CaModel traces and compiler dumps are
+cleared after each case. The live JIT cache lasts for the module. Logs, pytest
+evidence, JUnit and container state are kept separately from scratch data.
+
+To resume a failed job with updated CI code, dispatch **Full AscTile qualification**
+on the fixed revision with the original base `report` tag and exact `cells` key.
+Leave `retry_blocked` off unless the diagnosed resource constraint has been
+addressed. Completed module archives remain subject to the same identity and
+inventory checks. Earlier non-retryable interruptions remain blockers.
+
 For investigation, the manual **Replay recorded simulator failures** workflow accepts
 an exact `dev-matrix-...` release tag. It verifies the archived evidence checksums
 and reruns its failed node IDs on the original image digest and source revision,
