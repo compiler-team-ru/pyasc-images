@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / 'ci'))
 import pipeline as base
 from model import expand, identity, pair_tag, pending, recipe, qualification_recipe, summarize
 
-from qualification import COMPATIBLE_RECIPES, aggregate, asset_json, cell_status, interruption, module_order, partial_cases
+from qualification import COMPATIBLE_RECIPES, PRE_DISK_RECIPE, aggregate, asset_json, cell_status, interruption, module_order, partial_cases
 
 RUN_STARTED = time.monotonic()
 REPO = base.REPO
@@ -85,7 +85,13 @@ def plan():
             published = {c['id']: c for c in prior['cells'] if c['status'] == 'published'}
             qr = qualification_recipe(ROOT)
             qname = 'qualification-' + qr[:16] + '.json'
-            qprior = asset_json(prior_release, qname) if any(a['name'] == qname for a in prior_release['assets']) else {}
+            assets = {a['name'] for a in prior_release['assets']}
+            if qname not in assets:
+                qname = 'qualification-' + PRE_DISK_RECIPE[:16] + '.json'
+            qprior = asset_json(prior_release, qname) if qname in assets else {}
+            if qprior:
+                assert qprior['base_report'] == r['tag_name'] and qprior['base_report_sha256'] == identity(report)
+                assert qprior['recipe'] == rh and qprior['qualification_recipe'] in (qr, PRE_DISK_RECIPE)
             complete = {c['id'] for c in qprior.get('cells', []) if c['status'] == 'complete' or
                         c.get('retryable') is False and os.environ.get('DEV_RETRY_BLOCKED') != 'true'}
             selected = set(filter(None, os.environ.get('INPUT_CELLS', '').split(',')))
@@ -132,6 +138,38 @@ def plan():
     print(json.dumps({'pending': len(chosen['pending']), 'cells': len(chosen['cells']), 'base_report': chosen['base_report']}))
 
 
+# Hold back space for evidence, the runner log and artifact upload.
+DISK_FLOOR = 2 * 1024**3
+
+
+def run_shard(args, stream, directory, timeout):
+    deadline = time.monotonic() + timeout
+    next_log = 0
+    process = None
+    try:
+        while True:
+            free = shutil.disk_usage(directory).free
+            now = time.monotonic()
+            if now >= next_log or free < DISK_FLOOR:
+                print(f'Qualification disk: {directory.name} free={free // 2**20} MiB', flush=True)
+                subprocess.run(['du', '-h', '--max-depth=1', str(directory)], check=False)
+                next_log = now + 300
+            if free < DISK_FLOOR:
+                return 125, False, free
+            if now >= deadline:
+                return 124, True, None
+            if process is None:
+                process = subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT)
+            try:
+                return process.wait(timeout=min(10, deadline - now)), False, None
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+
+
 def container(image, directory, command, *, source=False, timeout=1800, log=None):
     directory.mkdir(parents=True, exist_ok=True)
     directory.chmod(0o777)
@@ -145,26 +183,43 @@ def container(image, directory, command, *, source=False, timeout=1800, log=None
             '-v', str(ROOT / 'dev') + ':/dev-check:ro']
     if source:
         args += ['-v', str(WORK / 'source') + ':/source:ro', '-e', 'PYTHONPATH=/dev-check']
+    shard = QUALIFY and directory.parent == WORK / 'shards'
+    if shard:
+        args += ['-e', 'CAMODEL_LOG_PATH=/results/camodel', '-e', 'DEV_SHARD_SCRATCH=1']
     try:
         timed_out = False
+        low_disk = None
         with open(log or directory / 'output.log', 'w') as stream:
-            try:
-                result = subprocess.run(args + [image] + command, stdout=stream, stderr=subprocess.STDOUT,
-                                        timeout=timeout)
-                returncode = result.returncode
-            except subprocess.TimeoutExpired:
-                # Own the deadline: GNU timeout's kill-after can kill the watchdog
-                # itself, returning -9 while the Docker container is still running.
-                timed_out = True
-                returncode = 124
+            if shard:
+                returncode, timed_out, low_disk = run_shard(args + [image] + command, stream, directory, timeout)
+            else:
+                try:
+                    result = subprocess.run(args + [image] + command, stdout=stream, stderr=subprocess.STDOUT,
+                                            timeout=timeout)
+                    returncode = result.returncode
+                except subprocess.TimeoutExpired:
+                    # Own the deadline: GNU timeout's kill-after can kill the watchdog
+                    # itself, returning -9 while the Docker container is still running.
+                    timed_out = True
+                    returncode = 124
         inspection = subprocess.run(['docker', 'inspect', name, '--format', '{{json .State}}'], capture_output=True, text=True)
         state = json.loads(inspection.stdout) if inspection.returncode == 0 else {}
+        if low_disk is not None:
+            state['DiskFreeBytes'] = low_disk
         save(directory / 'container-state.json', {'returncode': returncode, 'timeout_seconds': timeout,
                                                 'timed_out': timed_out,
                                                 'state': state, 'inspection_error': inspection.stderr if inspection.returncode else None})
         return returncode
     finally:
         subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if shard:
+            # Docker writes as root. Only remove this job's disposable paths.
+            paths = [directory / key for key in ('camodel', 'cache', 'dumps')]
+            if os.environ.get('GITHUB_ACTIONS') == 'true':
+                base.run('sudo', '-n', 'rm', '-rf', '--', *map(str, paths))
+            else:
+                for path in paths:
+                    shutil.rmtree(path, ignore_errors=True)
 
 
 def source_tree(sha):
@@ -254,6 +309,13 @@ def suite(image, cell, tag):
     if prior:
         assert prior['cell_id'] == cell['id'] and prior['qualification_recipe'] == cell['qualification_recipe']
         assert prior['suite']['inventory'] == inventory
+    # Carry forward non-retryable timeouts as blockers, never as completed tests.
+    if not prior:
+        old = next((r for qr, _, r in sources if qr == PRE_DISK_RECIPE), None)
+        if old and any(a['name'] == 'progress.json' for a in old['assets']):
+            prior = asset_json(old, 'progress.json')
+            assert prior['cell_id'] == cell['id'] and prior['qualification_recipe'] == PRE_DISK_RECIPE
+            assert prior['suite']['inventory'] == inventory
     previous = {m['module']: m for m in prior.get('suite', {}).get('modules', [])}
     summaries = {m: {'module': m, 'status': 'not-run', 'collected': len(nodes), 'executed': 0}
                  for m, nodes in modules.items()}
@@ -300,7 +362,7 @@ def suite(image, cell, tag):
             summaries[module] = {'module': module, 'status': 'complete', **summary,
                                  'evidence_recipe': qr, 'evidence_url': asset['browser_download_url'],
                                  'evidence_sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
-        elif previous.get(module, {}).get('retryable') is False and os.environ.get('DEV_RETRY_BLOCKED') != 'true':
+        elif previous.get(module, {}).get('status') == 'blocked' and previous[module].get('retryable') is False and os.environ.get('DEV_RETRY_BLOCKED') != 'true':
             summaries[module] = previous[module]
         else:
             remaining.append(module)
@@ -351,8 +413,8 @@ def suite(image, cell, tag):
                              'evidence_sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
         checkpoint(force=not complete)
         print(json.dumps({'module': module, 'status': summaries[module]['status'], 'counts': summary['counts']}), flush=True)
-        for cache in ('cache', 'dumps'):
-            shutil.rmtree(folder / cache, ignore_errors=True)
+        if summary.get('category') == 'disk':
+            raise RuntimeError(summary['reason'])
     return checkpoint(force=True)
 
 def build():

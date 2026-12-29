@@ -91,8 +91,12 @@ jobs:
         with:
           name: plan
           path: work
-      - name: Release disk space for toolkit installation
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - name: Free unused SDKs on the hosted runner
+        run: |
+          df -h . /var/lib/docker
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /usr/share/swift /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          df -h . /var/lib/docker
       - name: Run full suite against published image digest
         env:
           GH_TOKEN: ${{ github.token }}

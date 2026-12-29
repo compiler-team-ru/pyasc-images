@@ -23,6 +23,63 @@ def complete(nodes):
 
 
 class Progress(unittest.TestCase):
+    def test_disk_guard_stops_only_this_shard_and_retains_evidence(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d, ExitStack() as stack:
+            root = Path(d)
+            folder = root / 'shards' / 'module'
+            for name in ('cache', 'camodel', 'dumps'):
+                (folder / name).mkdir(parents=True)
+            (folder / 'evidence.json').write_text('{}')
+            stack.enter_context(patch.object(pipeline, 'WORK', root))
+            stack.enter_context(patch.object(pipeline, 'QUALIFY', True))
+            stack.enter_context(patch.dict(os.environ, {'GITHUB_ACTIONS': 'false'}))
+            stack.enter_context(patch.object(pipeline.shutil, 'disk_usage', side_effect=[
+                SimpleNamespace(free=5 * 1024**3), SimpleNamespace(free=1024**3)]))
+            process = stack.enter_context(patch.object(pipeline.subprocess, 'Popen')).return_value
+            process.wait.side_effect = [subprocess.TimeoutExpired('docker', 10), 0]
+            process.poll.return_value = None
+            run = stack.enter_context(patch.object(pipeline.subprocess, 'run',
+                return_value=subprocess.CompletedProcess([], 0, '{}', '')))
+            rc = pipeline.container('image', folder, ['pytest'], source=True)
+            state = json.loads((folder / 'container-state.json').read_text())
+            self.assertEqual(interruption(rc, state['state'])[0], 'disk')
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(state['timed_out'])
+            process.kill.assert_called_once()
+            self.assertEqual(run.call_args.args[0][:3], ['docker', 'rm', '-f'])
+            self.assertEqual({p.name for p in folder.iterdir()},
+                             {'evidence.json', 'output.log', 'container-state.json'})
+
+    def test_shard_admission_timeout_and_nonzero_exit(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d, patch.object(pipeline.subprocess, 'run'), \
+                patch.object(pipeline.subprocess, 'Popen') as start, \
+                patch.object(pipeline.shutil, 'disk_usage') as usage:
+            usage.return_value = SimpleNamespace(free=0)
+            self.assertEqual(pipeline.run_shard([], None, Path(d), 100), (125, False, 0))
+            start.assert_not_called()
+            usage.return_value = SimpleNamespace(free=5 * 1024**3)
+            start.return_value.wait.return_value = 1
+            self.assertEqual(pipeline.run_shard([], None, Path(d), 100), (1, False, None))
+            self.assertEqual(pipeline.run_shard([], None, Path(d), 0), (124, True, None))
+
+    def test_case_cleanup_preserves_jit_and_evidence(self):
+        import evidence
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name in ('camodel', 'cache', 'dumps'):
+                (root / name).mkdir()
+                (root / name / 'data').write_text('data')
+            (root / 'camodel' / 'link').symlink_to(root / 'cache')
+            (root / 'evidence.json').write_text('{}')
+            with patch.dict(os.environ, {'DEV_EVIDENCE': str(root / 'evidence.json'), 'DEV_SHARD_SCRATCH':'1'}):
+                evidence.pytest_runtest_logfinish('node', None)
+            self.assertEqual(list((root / 'camodel').iterdir()), [])
+            self.assertEqual(list((root / 'dumps').iterdir()), [])
+            self.assertEqual((root / 'cache/data').read_text(), 'data')
+            self.assertEqual((root / 'evidence.json').read_text(), '{}')
+
     def test_deadline_is_retryable_and_container_is_removed(self):
         for exitcode in (None, -9, 137, 0):
             with self.subTest(exitcode=exitcode), tempfile.TemporaryDirectory() as d:

@@ -7,7 +7,10 @@ import urllib.request
 # Reviewed compatibility: same immutable image, complete module inventory, Model /
 # Ascend950PR_9599, 2 CPUs, 12 GiB, assertions and upstream markers unchanged.
 # Only COMPLETE evidence can be imported. Remove these if execution semantics change.
+# Disk management changed, but the test protocol and image inputs did not.
+PRE_DISK_RECIPE = '65d2f3b94856f533ab0f0dabe5d4edb279c2295a5fcfae6641b0db790dc5f301'
 COMPATIBLE_RECIPES = (
+    PRE_DISK_RECIPE,
     '4973dbcb719cc5626e92361faf7b5cec060ade9d6eed17a1289220aa19b92842',
     'f731ab20ccbd7abb1169fb7a0d37d84330cbb36558b79082d39c1fbc6e63d9ce',
     'b245baa902eaa59889884850e7664757d027a821339bc089d1d50387458b88d5',
@@ -29,6 +32,8 @@ def asset_json(release, name):
 
 
 def interruption(returncode, state, budget_limited=False):
+    if 'DiskFreeBytes' in state:
+        return 'disk', f"Disk guard stopped the module with {state['DiskFreeBytes']} bytes free", False
     if state.get('OOMKilled'):
         return 'oom', 'Docker reports that the container was OOM-killed', False
     if returncode == 124:
